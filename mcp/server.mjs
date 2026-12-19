@@ -11,8 +11,10 @@ import { mcpSessionId, sessionGroupTitle, withSession } from "../lib/session-id.
 import {
   MODE_PATH,
   ARTIFACTS_DIR,
+  SCREENSHOTS_DIR,
   RUN_DIR,
   EXTENSION_ID,
+  HOST_NAME,
   ensureRunDir,
 } from "../lib/paths.mjs";
 
@@ -26,25 +28,25 @@ const TOOLS = [
   {
     name: "probes_unregister",
     description:
-      "Unregister MAIN-world fetch/XHR probes. They are not injected on tiktok.com / tiktokshop.com.",
+      "Unregister any legacy MAIN-world fetch/XHR probes left over from older versions.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "status",
     description:
-      "grok-browser-use connection status (connected/connecting/disconnected). Does not activate any window. MCP stays up even if the extension is asleep. Includes this Grok session's tab group.",
+      "browser-bridge connection status (connected/connecting/disconnected). Does not activate any window. MCP stays up even if the extension is asleep. Includes this session's Agent Browser tab group.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
     name: "list_tabs",
     description:
-      "List tabs in this Grok session's tab group (Grok Browser · <id>). Does not activate them. Pass scope=all to see every Grok session group (still not the user's other tabs).",
+      "List tabs in this session's tab group (Agent Browser · <id>). Does not activate them. Pass scope=all to see every Agent Browser session group (still not the user's other tabs).",
     inputSchema: {
       type: "object",
       properties: {
         scope: {
           type: "string",
-          description: "session (default) or all Grok Browser groups",
+          description: "session (default) or all Agent Browser groups",
         },
       },
       additionalProperties: false,
@@ -53,7 +55,7 @@ const TOOLS = [
   {
     name: "new_tab",
     description:
-      "Open a tab in this Grok session's tab group (Grok Browser · <id>). Shows a pointer overlay. Defaults to visible so the user can watch.",
+      "Open a tab in this session's tab group (Agent Browser · <id>). Shows a smooth pointer overlay. Defaults to visible so the user can watch.",
     inputSchema: {
       type: "object",
       properties: {
@@ -160,7 +162,8 @@ const TOOLS = [
   },
   {
     name: "press",
-    description: "Press a key in the tab (for example Enter).",
+    description:
+      "Press a key or chord (e.g. Enter, Escape, Tab, ArrowDown, Meta+a) via CDP Input.dispatchKeyEvent with DOM fallback.",
     inputSchema: {
       type: "object",
       properties: { tabId: { type: "number" }, key: { type: "string" } },
@@ -209,7 +212,8 @@ const TOOLS = [
   },
   {
     name: "screenshot",
-    description: "PNG screenshot of a tab via CDP. Waits for network idle unless wait is false. Saves under tests/artifacts if fileName is set.",
+    description:
+      "PNG screenshot of a tab via CDP (pointer overlay is auto-hidden during capture). Returns both file metadata and an MCP image block. Waits for network idle unless wait is false.",
     inputSchema: {
       type: "object",
       properties: {
@@ -269,7 +273,7 @@ const TOOLS = [
   {
     name: "console",
     description:
-      "List console messages for a Grok Browser tab via CDP Runtime (same data chrome-devtools-mcp list_console_messages uses). Background read; does not open the DevTools UI.",
+      "List console messages for an Agent Browser tab via CDP Runtime (same data chrome-devtools-mcp list_console_messages uses). Background read; does not open the DevTools UI.",
     inputSchema: {
       type: "object",
       properties: {
@@ -283,7 +287,7 @@ const TOOLS = [
   {
     name: "network",
     description:
-      "List network requests for a Grok Browser tab via CDP Network (same protocol chrome-devtools-mcp list_network_requests uses). Background read; does not open the DevTools UI.",
+      "List network requests for an Agent Browser tab via CDP Network (same protocol chrome-devtools-mcp list_network_requests uses). Background read; does not open the DevTools UI.",
     inputSchema: {
       type: "object",
       properties: {
@@ -407,7 +411,9 @@ export class BrowserControlServer {
 
   async attachDailyBroker() {
     if (this.attaching) return this.attaching;
-    const isolated = Boolean(process.env.GROK_BROWSER_DAILY_SOCKET);
+    const isolated = Boolean(
+      process.env.BROWSER_BRIDGE_DAILY_SOCKET || process.env.GROK_BROWSER_DAILY_SOCKET
+    );
     this.attaching = (async () => {
       const next = await ensureDailyBroker({
         installHost: !isolated,
@@ -438,7 +444,7 @@ export class BrowserControlServer {
     }
     if (!this.broker || typeof this.broker.waitReady !== "function") {
       throw new Error(
-        "grok-browser-use is not connected. Open Google Chrome with the unpacked grok-browser-use extension loaded."
+        "browser-bridge is not connected. Open Google Chrome with the unpacked Browser Bridge extension loaded."
       );
     }
     try {
@@ -450,7 +456,7 @@ export class BrowserControlServer {
       this.connectionError = null;
     } catch (err) {
       throw new Error(
-        "grok-browser-use is not connected. Open Google Chrome with the unpacked grok-browser-use extension loaded. " +
+        "browser-bridge is not connected. Open Google Chrome with the unpacked Browser Bridge extension loaded. " +
           String(err && err.message ? err.message : err)
       );
     }
@@ -470,6 +476,7 @@ export class BrowserControlServer {
       connectionState: this.connectionState(),
       mode: this.mode,
       extensionId: EXTENSION_ID,
+      hostName: HOST_NAME,
       pid: this.launched && this.launched.pid,
       hubPid: this.broker && this.broker.hubPid,
       sharedBroker: this.sharedDaily,
@@ -478,13 +485,14 @@ export class BrowserControlServer {
       started: this.started,
       hint: connected
         ? undefined
-        : "Open Google Chrome with the unpacked grok-browser-use extension. Native host com.xai.grok.browser must be installed.",
+        : `Open Google Chrome with the unpacked Browser Bridge extension. Native host ${HOST_NAME} must be installed.`,
     };
   }
 
   async startBrowser() {
     ensureRunDir();
-    const target = process.env.GROK_BROWSER_TARGET || "daily";
+    const target =
+      process.env.BROWSER_BRIDGE_TARGET || process.env.GROK_BROWSER_TARGET || "daily";
     this.mode = target === "cft" ? "headless" : "daily";
     if (this.mode === "daily") {
       await this.attachDailyBroker();
@@ -744,11 +752,30 @@ export class BrowserControlServer {
 
   async saveScreenshot(tabId, fileName, wait) {
     const shot = await this.req("tabs.screenshot", { tabId, wait });
-    const name = fileName || `tab-${tabId}.png`;
-    const filePath = path.join(ARTIFACTS_DIR, name);
-    fs.mkdirSync(ARTIFACTS_DIR, { recursive: true });
-    fs.writeFileSync(filePath, Buffer.from(shot.pngBase64, "base64"));
-    return { filePath, bytes: fs.statSync(filePath).size };
+    if (!shot || typeof shot.pngBase64 !== "string" || !shot.pngBase64.length) {
+      return {
+        skipped: true,
+        cdpDenied: Boolean(shot && shot.cdpDenied),
+        reason: (shot && shot.reason) || "screenshot unavailable",
+      };
+    }
+    const rawName = fileName ? path.basename(String(fileName)) : `tab-${tabId}.png`;
+    const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, "_") || `tab-${tabId}.png`;
+    const filePath = path.join(SCREENSHOTS_DIR, safeName);
+    fs.mkdirSync(SCREENSHOTS_DIR, { recursive: true });
+    const buf = Buffer.from(shot.pngBase64, "base64");
+    fs.writeFileSync(filePath, buf);
+    const meta = {
+      filePath,
+      bytes: buf.length,
+      ...(shot.via ? { via: shot.via } : {}),
+      ...(shot.cdpDenied ? { cdpDenied: true } : {}),
+    };
+    Object.defineProperty(meta, "_image", {
+      value: { data: shot.pngBase64, mimeType: "image/png" },
+      enumerable: false,
+    });
+    return meta;
   }
 
   async runParallel(ops) {
@@ -772,10 +799,16 @@ export class BrowserControlServer {
   }
 }
 
-function textResult(obj) {
-  return {
-    content: [{ type: "text", text: JSON.stringify(obj, null, 2) }],
-  };
+function formatToolResult(obj) {
+  const content = [{ type: "text", text: JSON.stringify(obj, null, 2) }];
+  if (obj && obj._image && obj._image.data) {
+    content.push({
+      type: "image",
+      data: obj._image.data,
+      mimeType: obj._image.mimeType || "image/png",
+    });
+  }
+  return { content };
 }
 
 function errorResult(message) {
@@ -816,7 +849,7 @@ async function main() {
           result: {
             protocolVersion: (params && params.protocolVersion) || "2024-11-05",
             capabilities: { tools: { listChanged: true } },
-            serverInfo: { name: "grok-browser-use", version: "0.6.11" },
+            serverInfo: { name: "browser-bridge", version: "0.7.0" },
           },
         });
         return;
@@ -835,7 +868,7 @@ async function main() {
         const name = params.name;
         const args = params.arguments || {};
         const result = await server.callTool(name, args);
-        write({ jsonrpc: "2.0", id, result: textResult(result) });
+        write({ jsonrpc: "2.0", id, result: formatToolResult(result) });
         return;
       }
       if (method === "ping") {
@@ -860,7 +893,7 @@ async function main() {
     }
   };
 
-  process.stderr.write(`gbu-mcp pid=${process.pid} stdin ready\n`);
+  process.stderr.write(`browser-bridge-mcp pid=${process.pid} stdin ready\n`);
   process.stdin.resume();
   process.stdin.on("data", (chunk) => {
     try {
@@ -868,7 +901,7 @@ async function main() {
         handle(msg);
       });
     } catch (err) {
-      process.stderr.write(`gbu-mcp decode: ${err}\n`);
+      process.stderr.write(`browser-bridge-mcp decode: ${err}\n`);
     }
   });
   process.stdin.on("end", async () => {

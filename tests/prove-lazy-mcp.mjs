@@ -12,7 +12,7 @@ async function main() {
     });
     const ms = Date.now() - t0;
     assert.ok(init && init.serverInfo, JSON.stringify(init));
-    assert.equal(init.serverInfo.name, "grok-browser-use");
+    assert.equal(init.serverInfo.name, "browser-bridge");
     assert.ok(ms < 3000, `initialize blocked ${ms}ms`);
     mcp.notify("notifications/initialized");
     await new Promise((r) => setTimeout(r, 200));

@@ -481,12 +481,13 @@ export async function cssForUid(tabId, uid) {
   const doc = await chrome.debugger.sendCommand({ tabId }, "DOM.getDocument", {
     depth: 0,
   });
+  const safeUid = String(uid || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   const { nodeId } = await chrome.debugger.sendCommand(
     { tabId },
     "DOM.querySelector",
     {
       nodeId: doc.root.nodeId,
-      selector: `[data-gbc-uid="${uid}"]`,
+      selector: `[data-bb-uid="${safeUid}"]`,
     }
   );
   if (!nodeId) throw new Error("uid not in DOM; snapshot first");
@@ -541,6 +542,115 @@ export async function cdpClick(tabId, x, y) {
   await dispatchMouse(tabId, { type: "mouseReleased", x, y, button: "left", clickCount: 1 });
 }
 
+const SPECIAL_KEYS = {
+  enter: { key: "Enter", code: "Enter", keyCode: 13, text: "\r" },
+  tab: { key: "Tab", code: "Tab", keyCode: 9 },
+  escape: { key: "Escape", code: "Escape", keyCode: 27 },
+  esc: { key: "Escape", code: "Escape", keyCode: 27 },
+  backspace: { key: "Backspace", code: "Backspace", keyCode: 8 },
+  delete: { key: "Delete", code: "Delete", keyCode: 46 },
+  space: { key: " ", code: "Space", keyCode: 32, text: " " },
+  " ": { key: " ", code: "Space", keyCode: 32, text: " " },
+  arrowup: { key: "ArrowUp", code: "ArrowUp", keyCode: 38 },
+  arrowdown: { key: "ArrowDown", code: "ArrowDown", keyCode: 40 },
+  arrowleft: { key: "ArrowLeft", code: "ArrowLeft", keyCode: 37 },
+  arrowright: { key: "ArrowRight", code: "ArrowRight", keyCode: 39 },
+  home: { key: "Home", code: "Home", keyCode: 36 },
+  end: { key: "End", code: "End", keyCode: 35 },
+  pageup: { key: "PageUp", code: "PageUp", keyCode: 33 },
+  pagedown: { key: "PageDown", code: "PageDown", keyCode: 34 },
+};
+
+const MODIFIER_BITS = {
+  alt: 1,
+  option: 1,
+  control: 2,
+  ctrl: 2,
+  meta: 4,
+  cmd: 4,
+  command: 4,
+  shift: 8,
+};
+
+export function parseKeyChord(keySpec) {
+  const raw = String(keySpec || "");
+  if (!raw) throw new Error("press requires key");
+  const parts = raw === "+" ? ["+"] : raw.split("+").map((p) => p.trim()).filter(Boolean);
+  let modifiers = 0;
+  while (parts.length > 1) {
+    const bit = MODIFIER_BITS[parts[0].toLowerCase()];
+    if (!bit) break;
+    modifiers |= bit;
+    parts.shift();
+  }
+  const token = parts.join("+") || raw;
+  const lower = token.toLowerCase();
+  if (SPECIAL_KEYS[lower]) {
+    const def = SPECIAL_KEYS[lower];
+    return {
+      key: def.key,
+      code: def.code,
+      windowsVirtualKeyCode: def.keyCode,
+      nativeVirtualKeyCode: def.keyCode,
+      modifiers,
+      text: modifiers & (2 | 4) ? undefined : def.text,
+    };
+  }
+  const fnMatch = /^f(\d{1,2})$/i.exec(token);
+  if (fnMatch) {
+    const num = Number(fnMatch[1]);
+    if (num >= 1 && num <= 12) {
+      return {
+        key: `F${num}`,
+        code: `F${num}`,
+        windowsVirtualKeyCode: 111 + num,
+        nativeVirtualKeyCode: 111 + num,
+        modifiers,
+      };
+    }
+  }
+  if (token.length === 1) {
+    const upper = token.toUpperCase();
+    const isLetter = /^[A-Z]$/.test(upper);
+    const isDigit = /^[0-9]$/.test(token);
+    const keyCode = isLetter || isDigit ? upper.charCodeAt(0) : token.charCodeAt(0);
+    const code = isLetter ? `Key${upper}` : isDigit ? `Digit${token}` : "";
+    const hasCommandMod = Boolean(modifiers & (1 | 2 | 4));
+    return {
+      key: token,
+      code,
+      windowsVirtualKeyCode: keyCode,
+      nativeVirtualKeyCode: keyCode,
+      modifiers,
+      text: hasCommandMod ? undefined : token,
+    };
+  }
+  return { key: token, code: token, windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0, modifiers };
+}
+
+export async function cdpPress(tabId, keySpec) {
+  const target = await attachCdp(tabId);
+  const desc = parseKeyChord(keySpec);
+  const downType = desc.text ? "keyDown" : "rawKeyDown";
+  const base = {
+    key: desc.key,
+    code: desc.code || undefined,
+    windowsVirtualKeyCode: desc.windowsVirtualKeyCode || undefined,
+    nativeVirtualKeyCode: desc.nativeVirtualKeyCode || undefined,
+    modifiers: desc.modifiers || 0,
+  };
+  await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+    type: downType,
+    ...base,
+    ...(desc.text ? { text: desc.text, unmodifiedText: desc.text } : {}),
+  });
+  await chrome.debugger.sendCommand(target, "Input.dispatchKeyEvent", {
+    type: "keyUp",
+    ...base,
+  });
+  return { ok: true, key: desc.key, modifiers: desc.modifiers, via: "cdp" };
+}
+
 const IPHONE_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
 const emulateOrigins = new Map();
@@ -581,6 +691,9 @@ export async function emulateDevice(tabId, spec) {
     await chrome.debugger.sendCommand(target, "Emulation.clearDeviceMetricsOverride", {}).catch(() => {});
     await chrome.debugger
       .sendCommand(target, "Emulation.setTouchEmulationEnabled", { enabled: false })
+      .catch(() => {});
+    await chrome.debugger
+      .sendCommand(target, "Network.setUserAgentOverride", { userAgent: "" })
       .catch(() => {});
     await restoreEmulateWindow(tabId);
     return { ok: true, cleared: true, tabId };

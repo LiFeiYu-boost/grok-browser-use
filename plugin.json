@@ -1,6 +1,6 @@
 {
-  "name": "grok-browser-use",
-  "version": "0.6.11",
-  "description": "grok-browser-use: drive daily Chrome from Grok (tab group, pointer, background CDP). Native messaging, no remote-debugging port.",
-  "keywords": ["browser", "chrome", "acceptance", "native-messaging", "grok-browser-use"]
+  "name": "browser-bridge",
+  "version": "0.7.0",
+  "description": "browser-bridge: drive daily Google Chrome from any MCP agent (Agent Browser tab group, smooth pointer, background CDP). Native messaging, no remote-debugging port.",
+  "keywords": ["browser", "chrome", "mcp", "native-messaging", "browser-bridge", "cdp"]
 }

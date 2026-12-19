@@ -57,7 +57,7 @@ async function main() {
   fs.writeFileSync(pagePath, Buffer.from(pageShot.pngBase64, "base64"));
   const windowPath = captureChrome("demo-tabgroup.png");
   const listed = await broker.request("tabs.list");
-  const grokTabs = listed.filter((t) => t.tabGroup === "Grok Browser");
+  const agentTabs = listed.filter((t) => t.tabGroup === "Agent Browser");
   broker.close();
   console.log(
     JSON.stringify(

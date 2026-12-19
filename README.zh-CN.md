@@ -1,8 +1,8 @@
-# grok-browser-use
+# browser-bridge
 
 **[English](README.md)** · **[简体中文](README.zh-CN.md)**
 
-**让 Grok 操作你正在用的 Chrome** — 不需要 `--remote-debugging-port`。
+**免弹窗直连你已登录的日常 Chrome** —— 适用于任意支持 MCP 的 Agent（Antigravity、Claude Code、Codex CLI、Cursor 等），无需 `--remote-debugging-port`，彻底告别 Chrome 的 *"Allow remote debugging?"* 弹窗。
 
 ![macOS](https://img.shields.io/badge/macOS-Chrome-4285F4?logo=googlechrome&logoColor=white)
 ![Node](https://img.shields.io/badge/Node.js-20+-339933?logo=nodedotjs&logoColor=white)
@@ -10,103 +10,58 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-000000)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
 
-独立标签分组、常驻彗星指针、后台读 console / network。不另起浏览器，也不要求打开远程调试端口。
+Chrome 136+ 默认配置目录屏蔽了 `--remote-debugging-port`，Chrome 144+ 的 `chrome://inspect/#remote-debugging` 每次重连都会弹出 **"Allow remote debugging?"**。`browser-bridge` 采用 **MV3 扩展 + Native Messaging Host (`com.boost.browser_bridge`)** 架构，直接复用日常 Chrome 登录态且不触发任何远程调试授权弹窗。
 
-Chrome 136+ 默认用户目录不再接受 `--remote-debugging-port`。[browser-use](https://github.com/browser-use/plugins) 和 [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) 都卡在这条线上。grok-browser-use 走 **MV3 扩展 + native messaging**，接到你已经登录的 profile。
+## 核心特性
 
-> 非 xAI / OpenAI 官方项目。灵感来自 Codex Chrome 插件的接入方式，实现是独立的。
+- **复用日常 Chrome，零 Allow 弹窗**：直接使用已登录的内部后台、邮箱与业务站点
+- **多 Agent 自动会话隔离**：每个 MCP 会话自动生成独立 ID 并归入专属 `Agent Browser · <id>` 标签组，互不干扰、不碰用户其他标签页
+- **物理弹簧 + 贝塞尔弧线指针**：极简黑白/银灰现代矢量指针 + 点击涟漪，封装在 Shadow DOM 内防样式污染，截图时自动隐藏
+- **后台 CDP 诊断**：静默采集 `console`（含调用栈）、`network`（含请求头与响应体）、`performance`（TTFB/FCP/LCP）、`css_styles`，不弹出 DevTools 面板
+- **真 CDP 键鼠与防误点护栏**：`click`、`hover`、`press`（支持 `Escape`/`Tab`/`Meta+a` 等组合键）优先走真 CDP 输入并支持 DOM 降级；`snapshot` 自动标记登出/删除类按钮为 `destructive`
+- **反爬站点避让**：对 `tiktok.com` / `tiktokshop.com` / `bytedance.com` 自动跳过 `chrome.debugger`，改用无 debugger 的 `page_info` / `fetch_json` / `captureVisibleTab`
+- **截图直返图片**：`screenshot` 落盘同时在 MCP 结果中直接返回 `image/png` 图像块
 
-## 亮点
-
-- **日常 Chrome，不是第二套配置** — 用你已经登录的 Gmail、内部后台、operax，不必再登一遍
-- **Grok Browser 标签分组** — 智能体开的页进独立分组，不和你正在看的标签搅在一起
-- **常驻指针** — 分组里常驻彗星指针，和系统箭头一眼能分开；不是点一下才闪一下
-- **后台 CDP** — 在这些标签上挂 `Runtime` + `Network`：console（含堆栈）、请求列表、单条 header + 截断 body、TTFB/FCP、计算样式。不打开 DevTools 面板
-- **wait_for** — 等网络空闲、console 匹配或选择器出现，再截图
-- **安全点击** — snapshot 把退出登录 / 删除标成 `destructive`；点击走 CDP 鼠标事件，不是假的 `el.click()`
-- **不需要 9222** — 不必打开 `chrome://inspect/#remote-debugging`
-
-## 架构
-
-```mermaid
-flowchart LR
-  G1[Grok session A] -->|stdio| M1[mcp/server.mjs]
-  G2[Grok session B] -->|stdio| M2[mcp/server.mjs]
-  M1 -->|client| HUB[本机共享 daily broker]
-  M2 -->|client| HUB
-  HUB -->|unix socket| H[native host]
-  H -->|native messaging| E[MV3 扩展]
-  E --> T[按 session 的 Grok Browser 分组]
-  T --> C[你的日常 Chrome]
-  E -->|chrome.debugger| D[CDP Runtime + Network]
-```
-
-日常 Chrome **整机只有一个 broker**（`run/daily.sock`）。每个 Grok session 的 MCP 都是这个 hub 的客户端。每个 session 自己的标签组（`Grok Browser · <id>`，来自 `GROK_SESSION_ID`），默认只操作自己开的标签。CfT 测试仍用按 pid 隔离的 socket。
-
-控制面（分组、指针、点击）走扩展。检查面用同一条 `chrome.debugger` 会话在后台读，不会把 Network 面板拉到前台。
-
-## 安装
+## 安装与配置
 
 ```bash
-git clone https://github.com/LiFeiYu-boost/grok-browser-use.git
-cd grok-browser-use
 chmod +x host/native-host.sh scripts/*.sh
 node scripts/install-host.mjs
 ```
 
-然后在 Chrome 里：
+在 Chrome 中加载扩展：
 
 1. 打开 `chrome://extensions`
-2. 打开 **Developer mode**
-3. **Load unpacked** → 选仓库里的 `extension/` 文件夹
+2. 开启 **开发者模式**
+3. 点击 **加载已解压的扩展程序** → 选择仓库内的 `extension/` 目录（如果已装过旧版，直接点 **重新加载** 即可）
 
-扩展 id 应是 `eljkchjmlpfpbobncnnimgfijfcehdja`（由 `extension/key.pem` 钉死）。native host 的 allowlist 绑这个 id。
+### 接入任意 MCP 客户端
 
-### 接到 Grok
+在 Antigravity / Claude Code / Codex CLI / Cursor 的 MCP 配置中指向 `scripts/run-mcp.sh`：
 
-```bash
-ln -s "$(pwd)" ~/.grok/plugins/grok-browser-use
+```json
+{
+  "mcpServers": {
+    "browser-bridge": {
+      "command": "/绝对路径/scripts/run-mcp.sh",
+      "env": {
+        "BROWSER_BRIDGE_TARGET": "daily"
+      }
+    }
+  }
+}
 ```
 
-**新开**一个 Grok 会话。MCP 入口是 `.mcp.json` → `scripts/run-mcp.sh`。
-
-安装后 Grok 会加载本仓库的 **`skills/grok-browser-use/SKILL.md`**（分组、指针、危险按钮、chrome-devtools 仅作 fallback）。Grok 用这个插件时如果觉得不顺手或有故障，会按 skill 给本仓库提 issue。
-
-## Grok 可以调用的工具
-
-| 动作 | 工具 |
-|------|------|
-| 开页、点、填、截图 | `new_tab` `snapshot` `click` `fill` `screenshot` `run_parallel` |
-| 悬停、滚动、下拉 | `hover` `scroll` `select_option` |
-| 等稳 | `wait_for`（`networkIdle` / `consolePattern` / `selector`）；`click` / `screenshot` 默认会等 |
-| 请求与日志 | `network` `get_network_request` `console` `get_console_message` |
-| 性能与样式 | `performance` `css_styles` |
-
-退出登录 / 删除一类控件在 `snapshot` 里会标 `destructive`。`click` 默认拒绝，除非传入 `confirmDestructive: true`。扩展睡着时 MCP 进程不会退出（看 `status.connectionState`）。
-
-只采集 **Grok Browser** 分组里的标签，不会去翻你正在用的其它页。
-
-## 测试
+## 运行测试
 
 ```bash
+node --test tests/test-*.mjs
 node tests/test-framing.mjs
-node tests/spike-native-messaging.mjs   # Chrome for Testing，不动日常 Chrome
-node tests/acceptance.mjs
+node tests/prove-singleton-broker.mjs
+node tests/prove-session-groups.mjs
+node tests/prove-daily-socket.mjs
 ```
 
-`tests/prove-*.mjs` 需要本机已经 Load unpacked，会对日常 Chrome 的 Grok 分组动手。
+## 开源协议
 
-## 目录
-
-```
-extension/   MV3 指针、CDP 收集、service worker
-host/        Chrome native messaging host
-mcp/         MCP stdio 服务
-lib/         broker · 安装 native host
-skills/      Grok skill
-tests/       单测、夹具、实机证明
-```
-
-## 许可证
-
-MIT。`extension/key.pem` 只用来固定 unpacked 扩展 id，不是云服务密钥。Fork 后若要换 id，自己重新生成一对 key。
+MIT。`extension/key.pem` 仅用于在本地固定未打包扩展 ID（供 Native Messaging 白名单匹配），并非任何云端凭据。

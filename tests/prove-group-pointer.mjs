@@ -34,11 +34,11 @@ async function main() {
       show: true,
     });
     tabId = created.tabId;
-    assert.equal(created.tabGroup, "Grok Browser");
+    assert.equal(created.tabGroup, "Agent Browser");
     const listed = await broker.request("tabs.list");
     const mine = listed.find((t) => t.tabId === tabId);
     assert.ok(mine, "created tab missing from list");
-    assert.equal(mine.tabGroup, "Grok Browser");
+    assert.equal(mine.tabGroup, "Agent Browser");
 
     const snap = await broker.request("tabs.snapshot", { tabId });
     const nameUid = snap.nodes.find((n) => n.id === "name" || n.name === "name")?.uid;

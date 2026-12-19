@@ -14,6 +14,7 @@ import {
   cssForUid,
   cdpClick,
   cdpHover,
+  cdpPress,
   emulateDevice,
 } from "./cdp-collector.js";
 import { TabOwnership } from "./tab-ownership.js";
@@ -22,7 +23,9 @@ import {
   sessionGroupTitle,
 } from "./session-id.js";
 
-const HOST_NAME = "com.xai.grok.browser";
+const HOST_NAME = "com.boost.browser_bridge";
+const LEGACY_PROBE_IDS = ["gbc-probe-main", "gbc-probe-bridge"];
+
 const OWNED_TAB_METHODS = new Set([
   "tabs.close",
   "tabs.snapshot",
@@ -47,22 +50,16 @@ const OWNED_TAB_METHODS = new Set([
   "diagnostics.consoleGet",
   "diagnostics.networkGet",
 ]);
+
 const FORBIDDEN = [];
-const grokTabIds = new Set();
+const agentTabIds = new Set();
 const tabOwnership = new TabOwnership(chrome);
 const lastSnap = new Map();
-const consoleBuf = [];
-const networkBuf = [];
-const BUF_MAX = 400;
-
-function pushBuf(buf, item) {
-  buf.push(item);
-  if (buf.length > BUF_MAX) buf.splice(0, buf.length - BUF_MAX);
-}
 
 let port = null;
 let reconnectTimer = null;
 let connecting = false;
+let reconnectDelayMs = 2000;
 
 function audit(kind, detail) {
   FORBIDDEN.push({ ts: Date.now(), kind, detail });
@@ -100,19 +97,13 @@ function connect() {
   });
 }
 
-let reconnectDelayMs = 2000;
-function scheduleReconnect(reason) {
+function scheduleReconnect(_reason) {
   if (reconnectTimer) return;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connect();
   }, reconnectDelayMs);
   reconnectDelayMs = Math.min(Math.max(reconnectDelayMs, 2000) * 2, 60000);
-  sendFallback(reason);
-}
-
-function sendFallback(_reason) {
-  // Native port is down; nothing we can send.
 }
 
 function send(obj) {
@@ -122,6 +113,15 @@ function send(obj) {
   } catch {
     port = null;
   }
+}
+
+async function cleanupLegacyProbes() {
+  if (!chrome.scripting || typeof chrome.scripting.unregisterContentScripts !== "function") {
+    return;
+  }
+  await chrome.scripting
+    .unregisterContentScripts({ ids: LEGACY_PROBE_IDS })
+    .catch(() => {});
 }
 
 async function handleCommand(msg) {
@@ -152,6 +152,9 @@ async function dispatch(method, params) {
       return await createTab(params);
     case "tabs.close":
       await chrome.tabs.remove(params.tabId);
+      await tabOwnership.forget(params.tabId).catch(() => {});
+      agentTabIds.delete(params.tabId);
+      lastSnap.delete(params.tabId);
       return { ok: true };
     case "tabs.snapshot":
       return await snapshot(params.tabId);
@@ -162,9 +165,7 @@ async function dispatch(method, params) {
     case "debugger.detachAll":
       return await detachAllCdp();
     case "probes.unregister":
-      await chrome.scripting
-        .unregisterContentScripts({ ids: ["gbc-probe-main", "gbc-probe-bridge"] })
-        .catch(() => {});
+      await cleanupLegacyProbes();
       return { ok: true };
     case "tabs.fill":
       return await fill(params.tabId, params.uid, params.value, params);
@@ -240,53 +241,18 @@ async function addToSessionGroup(tab, sessionId) {
   return { groupId, tabGroup: title };
 }
 
-const PROBE_EXCLUDE = [
-  "*://*.tiktok.com/*",
-  "*://tiktok.com/*",
-  "*://*.tiktokshop.com/*",
-  "*://tiktokshop.com/*",
-  "*://*.bytedance.com/*",
-  "*://bytedance.com/*",
-];
-
-async function registerProbes() {
-  await chrome.scripting
-    .unregisterContentScripts({ ids: ["gbc-probe-main", "gbc-probe-bridge"] })
-    .catch(() => {});
-  await chrome.scripting.registerContentScripts([
-    {
-      id: "gbc-probe-main",
-      js: ["probe-main.js"],
-      matches: ["http://*/*", "https://*/*"],
-      excludeMatches: PROBE_EXCLUDE,
-      runAt: "document_start",
-      world: "MAIN",
-      persistAcrossSessions: false,
-    },
-    {
-      id: "gbc-probe-bridge",
-      js: ["probe-bridge.js"],
-      matches: ["http://*/*", "https://*/*"],
-      excludeMatches: PROBE_EXCLUDE,
-      runAt: "document_start",
-      persistAcrossSessions: false,
-    },
-  ]);
-}
-
 async function createTab(params) {
   const active = params.show !== false;
   if (active) {
     audit("tabs.create.active", { url: params.url, grouped: true });
   }
-  await registerProbes().catch(() => {});
   const tab = await chrome.tabs.create({
     url: "about:blank",
     active,
   });
   try {
     await tabOwnership.claim(tab.id, params.sessionId);
-    grokTabIds.add(tab.id);
+    agentTabIds.add(tab.id);
     const grouped = await addToSessionGroup(tab, params.sessionId);
     const groupId = grouped.groupId;
     const dest = String(params.url || "");
@@ -316,7 +282,7 @@ async function createTab(params) {
     // The caller never received a usable tab ID. Clean up only this new tab.
     await chrome.tabs.remove(tab.id).catch(() => {});
     await tabOwnership.forget(tab.id).catch(() => {});
-    grokTabIds.delete(tab.id);
+    agentTabIds.delete(tab.id);
     throw err;
   }
 }
@@ -342,12 +308,31 @@ function waitComplete(tabId, timeoutMs = 15000) {
   });
 }
 
-function snapshotInFrame() {
+// Single-pass atomic snapshot: clears stale data-bb-uid markers first and
+// assigns final per-frame unique uids in one injection (eliminates two-pass race).
+function snapshotInFrame(snapNonce) {
   const DESTRUCTIVE =
     /(log\s*out|sign\s*out|signout|退出登录|注销|delete account|删除账号|删除账户|断开连接|解除连接|解除绑定|\bdisconnect\b)/i;
   const MAX_NODES = 250;
   const sel =
     'a, button, input, textarea, select, option, summary, label, [onclick], [contenteditable="true"], [tabindex]:not([tabindex="-1"]), [role="button"], [role="link"], [role="checkbox"], [role="radio"], [role="textbox"], [role="combobox"], [role="tab"], [role="menuitem"], [role="option"], [role="switch"], [role="searchbox"], [role="slider"]';
+
+  for (const stale of document.querySelectorAll("[data-bb-uid], [data-bb-destructive]")) {
+    stale.removeAttribute("data-bb-uid");
+    stale.removeAttribute("data-bb-destructive");
+  }
+
+  let isTop = false;
+  try {
+    isTop = window === window.top;
+  } catch {
+    isTop = false;
+  }
+  const frameTag = isTop
+    ? "0"
+    : Math.random().toString(36).slice(2, 6) + String(snapNonce || "").slice(-2);
+  const uidPrefix = `f${frameTag}-`;
+
   const implicitRole = (el) => {
     const role = el.getAttribute("role");
     if (role) return role;
@@ -367,6 +352,7 @@ function snapshotInFrame() {
     if (el.isContentEditable) return "textbox";
     return tag;
   };
+
   const accessibleName = (el) => {
     const labelled = el.getAttribute("aria-labelledby");
     if (labelled) {
@@ -391,6 +377,7 @@ function snapshotInFrame() {
       ""
     );
   };
+
   const visibleBox = (el) => {
     if (!el) return null;
     const r = el.getBoundingClientRect();
@@ -399,6 +386,7 @@ function snapshotInFrame() {
     if (r.width <= 0 || r.height <= 0) return null;
     return r;
   };
+
   const nodes = [];
   const seen = new Set();
   for (const el of document.querySelectorAll(sel)) {
@@ -433,10 +421,10 @@ function snapshotInFrame() {
     const href = el.href || el.getAttribute("href") || "";
     const destructive =
       DESTRUCTIVE.test(`${name} ${href}`) || /^(删除|delete)$/i.test(name);
-    const uid = "e" + (nodes.length + 1);
-    boxEl.setAttribute("data-gbc-uid", uid);
-    if (destructive) boxEl.setAttribute("data-gbc-destructive", "1");
-    else boxEl.removeAttribute("data-gbc-destructive");
+    const uid = uidPrefix + "e" + (nodes.length + 1);
+    boxEl.setAttribute("data-bb-uid", uid);
+    if (destructive) boxEl.setAttribute("data-bb-destructive", "1");
+    else boxEl.removeAttribute("data-bb-destructive");
     let x = r.left + r.width / 2;
     let y = r.top + r.height / 2;
     try {
@@ -508,11 +496,15 @@ function snapshotInFrame() {
   };
 }
 
+let snapCounter = 0;
+
 async function snapshot(tabId) {
+  const nonce = (++snapCounter).toString(36);
   const injections = await Promise.race([
     chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: snapshotInFrame,
+      args: [nonce],
     }),
     new Promise((_, reject) =>
       setTimeout(() => reject(new Error("snapshot script timeout")), 8000)
@@ -537,20 +529,6 @@ async function snapshot(tabId) {
       continue;
     }
     frameUsed += 1;
-    const prefix = `f${inj.frameId}-`;
-    const pairs = (res.nodes || []).map((n) => [n.uid, prefix + n.uid]);
-    if (pairs.length) {
-      await chrome.scripting.executeScript({
-        target: { tabId, frameIds: [inj.frameId] },
-        func: (list) => {
-          for (const [from, to] of list) {
-            const el = document.querySelector(`[data-gbc-uid="${from}"]`);
-            if (el) el.setAttribute("data-gbc-uid", to);
-          }
-        },
-        args: [pairs],
-      }).catch(() => {});
-    }
     if (!url && res.href) url = res.href;
     if (!title && res.title) title = res.title;
     if (!excerpt && res.excerpt) excerpt = res.excerpt;
@@ -563,7 +541,7 @@ async function snapshot(tabId) {
     });
     if (res.truncated) truncated = true;
     for (const n of res.nodes || []) {
-      nodes.push({ ...n, uid: prefix + n.uid, frameId: inj.frameId });
+      nodes.push({ ...n, frameId: inj.frameId });
     }
   }
   const out = {
@@ -586,7 +564,8 @@ async function locateUid(tabId, uid) {
   const injections = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: (targetUid) => {
-      const el = document.querySelector(`[data-gbc-uid="${targetUid}"]`);
+      const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+      const el = document.querySelector(`[data-bb-uid="${esc}"]`);
       if (!el) return null;
       el.scrollIntoView({ block: "center", inline: "nearest" });
       const r = el.getBoundingClientRect();
@@ -618,7 +597,7 @@ async function locateUid(tabId, uid) {
         ok: true,
         tag: el.tagName.toLowerCase(),
         name,
-        destructive: el.getAttribute("data-gbc-destructive") === "1",
+        destructive: el.getAttribute("data-bb-destructive") === "1",
         disabled: Boolean(el.disabled),
         crossOrigin,
         x,
@@ -657,11 +636,23 @@ async function movePointerTo(tabId, x, y, pulse) {
   await chrome.scripting.executeScript({
     target: { tabId },
     func: (px, py, doPulse) => {
-      if (!window.__gbcPointer) return;
-      window.__gbcPointer.move(px, py);
-      if (doPulse) window.__gbcPointer.pulse();
+      if (!window.__bbPointer) return;
+      window.__bbPointer.move(px, py);
+      if (doPulse) window.__bbPointer.pulse();
     },
     args: [x, y, Boolean(pulse)],
+  }).catch(() => {});
+}
+
+async function setPointerScreenshotHidden(tabId, hidden) {
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: (hide) => {
+      if (window.__bbPointer && typeof window.__bbPointer.setScreenshotHidden === "function") {
+        window.__bbPointer.setScreenshotHidden(hide);
+      }
+    },
+    args: [Boolean(hidden)],
   }).catch(() => {});
 }
 
@@ -673,63 +664,27 @@ async function maybeWait(tabId, params) {
   }).catch(() => {});
 }
 
-async function refreshGrokTabs() {
+async function refreshAgentTabs() {
   const tabs = await tabOwnership.list({ scope: "all" });
-  grokTabIds.clear();
-  for (const tab of tabs) grokTabIds.add(tab.tabId);
-}
-
-function readConsole(params = {}) {
-  const tabId = params.tabId;
-  const level = params.level;
-  const limit = Math.min(Number(params.limit) || 80, BUF_MAX);
-  let rows = consoleBuf.slice();
-  if (tabId != null) rows = rows.filter((r) => r.tabId === tabId);
-  if (level && level !== "all") {
-    rows = rows.filter((r) => r.level === level);
-  }
-  return { count: rows.length, entries: rows.slice(-limit) };
-}
-
-function readNetwork(params = {}) {
-  const tabId = params.tabId;
-  const limit = Math.min(Number(params.limit) || 80, BUF_MAX);
-  let rows = networkBuf.slice();
-  if (tabId != null) rows = rows.filter((r) => r.tabId === tabId);
-  if (params.failedOnly) {
-    rows = rows.filter(
-      (r) => r.error || (typeof r.status === "number" && (r.status >= 400 || r.ok === false))
-    );
-  }
-  return { count: rows.length, entries: rows.slice(-limit) };
+  agentTabIds.clear();
+  for (const tab of tabs) agentTabIds.add(tab.tabId);
 }
 
 async function ensurePointer(tabId) {
-  grokTabIds.add(tabId);
+  agentTabIds.add(tabId);
   await chrome.scripting.executeScript({
     target: { tabId },
     files: ["pointer.js"],
   }).catch(() => {});
-  if (!(await tabCdpDenied(tabId))) {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      world: "MAIN",
-      files: ["probe-main.js"],
-    }).catch(() => {});
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["probe-bridge.js"],
-    }).catch(() => {});
-  }
   await chrome.scripting.executeScript({
     target: { tabId },
-    func: () => window.__gbcPointer && window.__gbcPointer.show(),
+    func: () => window.__bbPointer && window.__bbPointer.show(),
   }).catch(() => {});
 }
 
-async function paintGrokPointers() {
-  await refreshGrokTabs();
-  for (const tabId of grokTabIds) {
+async function paintAgentPointers() {
+  await refreshAgentTabs();
+  for (const tabId of agentTabIds) {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab || !tab.url || !/^https?:/.test(tab.url)) continue;
     await ensurePointer(tab.id).catch(() => {});
@@ -741,12 +696,12 @@ async function hasPointer(tabId) {
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId },
     func: () => {
-      const shown = window.__gbcPointer ? window.__gbcPointer.show() : { has: false };
-      const el = document.getElementById("gbc-pointer-root");
+      const shown = window.__bbPointer ? window.__bbPointer.show() : { has: false };
+      const el = document.getElementById("bb-pointer-root");
       return {
         has: Boolean(el),
-        left: el ? el.style.left : shown.left || null,
-        top: el ? el.style.top : shown.top || null,
+        left: shown.left || null,
+        top: shown.top || null,
       };
     },
   });
@@ -774,7 +729,8 @@ async function click(tabId, uid, params = {}) {
     const injections = await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: (targetUid) => {
-        const el = document.querySelector(`[data-gbc-uid="${targetUid}"]`);
+        const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+        const el = document.querySelector(`[data-bb-uid="${esc}"]`);
         if (!el) return null;
         el.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
         el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
@@ -799,7 +755,8 @@ async function domClick(tabId, uid, params = {}) {
   const injections = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: (targetUid) => {
-      const el = document.querySelector(`[data-gbc-uid="${targetUid}"]`);
+      const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+      const el = document.querySelector(`[data-bb-uid="${esc}"]`);
       if (!el) return null;
       el.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
       el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
@@ -824,7 +781,8 @@ async function fill(tabId, uid, value, params = {}) {
   const injections = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: (targetUid, nextValue) => {
-      const el = document.querySelector(`[data-gbc-uid="${targetUid}"]`);
+      const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+      const el = document.querySelector(`[data-bb-uid="${esc}"]`);
       if (!el) return null;
       el.focus();
       const editable =
@@ -872,7 +830,8 @@ async function hover(tabId, uid) {
     await chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       func: (targetUid) => {
-        const el = document.querySelector(`[data-gbc-uid="${targetUid}"]`);
+        const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+        const el = document.querySelector(`[data-bb-uid="${esc}"]`);
         if (!el) return;
         el.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
         el.dispatchEvent(new MouseEvent("mouseenter", { bubbles: false }));
@@ -907,7 +866,8 @@ async function selectOption(tabId, uid, value) {
   const injections = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: (targetUid, want) => {
-      let el = document.querySelector(`[data-gbc-uid="${targetUid}"]`);
+      const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+      let el = document.querySelector(`[data-bb-uid="${esc}"]`);
       if (!el) return null;
       if (el.tagName.toLowerCase() === "option") {
         el = el.closest("select") || el;
@@ -939,18 +899,25 @@ async function selectOption(tabId, uid, value) {
 }
 
 async function press(tabId, key) {
+  if (!(await tabCdpDenied(tabId))) {
+    try {
+      return await cdpPress(tabId, key);
+    } catch {
+      // Fall back to DOM key dispatch if CDP is unavailable on this tab.
+    }
+  }
   const injections = await chrome.scripting.executeScript({
     target: { tabId, allFrames: true },
     func: (k) => {
       const el = document.activeElement;
       if (!el || el === document.body) return null;
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
-      el.dispatchEvent(new KeyboardEvent("keyup", { key: k, bubbles: true }));
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent("keyup", { key: k, bubbles: true, cancelable: true }));
       if (k === "Enter" && (el.tagName === "INPUT" || el.tagName === "TEXTAREA")) {
         const form = el.form;
         if (form) form.requestSubmit ? form.requestSubmit() : form.submit();
       }
-      return { ok: true, tag: el.tagName.toLowerCase() };
+      return { ok: true, tag: el.tagName.toLowerCase(), via: "dom" };
     },
     args: [key],
   });
@@ -960,9 +927,9 @@ async function press(tabId, key) {
     target: { tabId },
     func: (k) => {
       const el = document.activeElement || document.body;
-      el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true }));
-      el.dispatchEvent(new KeyboardEvent("keyup", { key: k, bubbles: true }));
-      return { ok: true };
+      el.dispatchEvent(new KeyboardEvent("keydown", { key: k, bubbles: true, cancelable: true }));
+      el.dispatchEvent(new KeyboardEvent("keyup", { key: k, bubbles: true, cancelable: true }));
+      return { ok: true, via: "dom" };
     },
     args: [key],
   });
@@ -985,18 +952,27 @@ async function waitFor(params) {
     });
   }
   if (params.selector || params.uid) {
-    const selector = params.selector || `[data-gbc-uid="${params.uid}"]`;
     const start = Date.now();
     while (Date.now() - start < timeoutMs) {
       const [{ result }] = await chrome.scripting.executeScript({
         target: { tabId },
-        func: (sel) => Boolean(document.querySelector(sel)),
-        args: [selector],
+        func: (sel, targetUid) => {
+          if (sel) return Boolean(document.querySelector(sel));
+          const esc = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(String(targetUid)) : String(targetUid);
+          return Boolean(document.querySelector(`[data-bb-uid="${esc}"]`));
+        },
+        args: [params.selector || null, params.uid || null],
       });
-      if (result) return { ok: true, waitedMs: Date.now() - start, selector };
+      if (result) {
+        return {
+          ok: true,
+          waitedMs: Date.now() - start,
+          selector: params.selector || `[data-bb-uid="${params.uid}"]`,
+        };
+      }
       await new Promise((r) => setTimeout(r, 50));
     }
-    throw new Error(`wait_for selector timeout: ${selector}`);
+    throw new Error(`wait_for selector timeout: ${params.selector || params.uid}`);
   }
   throw new Error("wait_for needs networkIdle, consolePattern, selector, or uid");
 }
@@ -1012,9 +988,8 @@ async function pageInfo(tabId) {
       apiResources: (() => {
         const names = performance.getEntriesByType("resource").map((e) => e.name);
         const apis = names.filter((u) => u.includes("/api/"));
-        const list = apis.filter((u) => u.includes("/sample/records/list") || u.includes("/sample/budget/review"));
         const paths = [...new Set(apis.map((u) => u.split("?")[0]))];
-        return { names: apis.slice(-40), paths, listUrls: list.slice(-6) };
+        return { names: apis.slice(-40), paths };
       })(),
       scripts: Array.from(document.scripts)
         .map((s) => s.src)
@@ -1089,12 +1064,17 @@ async function screenshot(tabId, params = {}) {
   if (await tabCdpDenied(tabId)) {
     const tab = await chrome.tabs.get(tabId);
     if (tab.active) {
-      const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-      return {
-        pngBase64: String(dataUrl || "").replace(/^data:image\/png;base64,/, ""),
-        via: "captureVisibleTab",
-        cdpDenied: true,
-      };
+      await setPointerScreenshotHidden(tabId, true);
+      try {
+        const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
+        return {
+          pngBase64: String(dataUrl || "").replace(/^data:image\/png;base64,/, ""),
+          via: "captureVisibleTab",
+          cdpDenied: true,
+        };
+      } finally {
+        await setPointerScreenshotHidden(tabId, false);
+      }
     }
     return {
       pngBase64: null,
@@ -1105,16 +1085,21 @@ async function screenshot(tabId, params = {}) {
   }
   await maybeWait(tabId, params);
   const target = await attachCdp(tabId);
-  const out = await chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
-    format: "png",
-    fromSurface: true,
-  });
-  return { pngBase64: out.data };
+  await setPointerScreenshotHidden(tabId, true);
+  try {
+    const out = await chrome.debugger.sendCommand(target, "Page.captureScreenshot", {
+      format: "png",
+      fromSurface: true,
+    });
+    return { pngBase64: out.data, via: "cdp" };
+  } finally {
+    await setPointerScreenshotHidden(tabId, false);
+  }
 }
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabOwnership.forget(tabId).catch(() => {});
-  grokTabIds.delete(tabId);
+  agentTabIds.delete(tabId);
   lastSnap.delete(tabId);
   try {
     detachCdp(tabId);
@@ -1124,101 +1109,41 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg && msg.type === "gbc-should-paint") {
+  if (msg && msg.type === "bb-should-paint") {
     const tabId = sender.tab && sender.tab.id;
-    refreshGrokTabs()
-      .then(() => sendResponse({ paint: Boolean(tabId && grokTabIds.has(tabId)) }))
+    refreshAgentTabs()
+      .then(() => sendResponse({ paint: Boolean(tabId && agentTabIds.has(tabId)) }))
       .catch(() => sendResponse({ paint: false }));
     return true;
   }
-  if (msg && msg.type === "gbc-probe" && msg.data) {
-    const tabId = sender.tab && sender.tab.id;
-    if (!tabId || !grokTabIds.has(tabId)) return;
-    if (msg.data.kind === "console") {
-      pushBuf(consoleBuf, {
-        tabId,
-        level: msg.data.level,
-        args: msg.data.args,
-        href: msg.data.href,
-        ts: msg.data.ts,
-      });
-    } else if (msg.data.kind === "fetch") {
-      pushBuf(networkBuf, {
-        tabId,
-        source: "page",
-        url: msg.data.url,
-        status: msg.data.status,
-        ok: msg.data.ok,
-        error: msg.data.error,
-        ms: msg.data.ms,
-        href: msg.data.href,
-        ts: msg.data.ts,
-      });
-    }
-  }
 });
-
-if (chrome.webRequest) {
-  chrome.webRequest.onCompleted.addListener(
-    (details) => {
-      if (!grokTabIds.has(details.tabId)) return;
-      pushBuf(networkBuf, {
-        tabId: details.tabId,
-        source: "webRequest",
-        url: details.url,
-        method: details.method,
-        status: details.statusCode,
-        type: details.type,
-        fromCache: details.fromCache,
-        ip: details.ip,
-        ts: Date.now(),
-      });
-    },
-    { urls: ["<all_urls>"] }
-  );
-  chrome.webRequest.onErrorOccurred.addListener(
-    (details) => {
-      if (!grokTabIds.has(details.tabId)) return;
-      pushBuf(networkBuf, {
-        tabId: details.tabId,
-        source: "webRequest",
-        url: details.url,
-        method: details.method,
-        error: details.error,
-        type: details.type,
-        ts: Date.now(),
-      });
-    },
-    { urls: ["<all_urls>"] }
-  );
-}
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
   if (info.status !== "complete") return;
   if (!tab.url || !/^https?:/.test(tab.url)) return;
-  refreshGrokTabs()
+  refreshAgentTabs()
     .then(() => {
-      if (grokTabIds.has(tabId)) return ensurePointer(tabId);
+      if (agentTabIds.has(tabId)) return ensurePointer(tabId);
     })
     .catch(() => {});
 });
 chrome.tabGroups.onUpdated.addListener(() => {
-  paintGrokPointers().catch(() => {});
+  paintAgentPointers().catch(() => {});
 });
 chrome.runtime.onInstalled.addListener(() => {
   connect();
-  registerProbes().catch(() => {});
-  paintGrokPointers().catch(() => {});
+  cleanupLegacyProbes().catch(() => {});
+  paintAgentPointers().catch(() => {});
 });
 chrome.runtime.onStartup.addListener(() => {
   connect();
-  registerProbes().catch(() => {});
-  paintGrokPointers().catch(() => {});
+  cleanupLegacyProbes().catch(() => {});
+  paintAgentPointers().catch(() => {});
 });
-chrome.alarms.create("gbc-keepalive", { periodInMinutes: 0.5 });
+chrome.alarms.create("bb-keepalive", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === "gbc-keepalive") connect();
+  if (alarm.name === "bb-keepalive") connect();
 });
 connect();
-registerProbes().catch(() => {});
-paintGrokPointers().catch(() => {});
+cleanupLegacyProbes().catch(() => {});
+paintAgentPointers().catch(() => {});

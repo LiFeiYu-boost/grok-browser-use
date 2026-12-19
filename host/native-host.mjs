@@ -79,11 +79,12 @@ async function connectSocketRetry(socketPaths, timeoutMs = 90000) {
 
 async function main() {
   const config = loadConfig();
-  const socketPath = process.env.GROK_BROWSER_SOCKET || config.socketPath;
-  if (!socketPath) throw new Error("no socketPath (set GROK_BROWSER_SOCKET or run/config.json)");
+  const envSocket = process.env.BROWSER_BRIDGE_SOCKET || process.env.GROK_BROWSER_SOCKET;
+  const socketPath = envSocket || config.socketPath;
+  if (!socketPath) throw new Error("no socketPath (set BROWSER_BRIDGE_SOCKET or run/config.json)");
   const dailySock = path.join(pluginRoot, "run", "daily.sock");
-  const paths = process.env.GROK_BROWSER_SOCKET ? [socketPath] : [socketPath, dailySock];
-  log({ event: "start", socketPath, envSocket: Boolean(process.env.GROK_BROWSER_SOCKET), ppid: process.ppid });
+  const paths = envSocket ? [socketPath] : [socketPath, dailySock];
+  log({ event: "start", socketPath, envSocket: Boolean(envSocket), ppid: process.ppid });
   const sock = await connectSocketRetry(paths);
   log({ event: "socket-connected" });
 
