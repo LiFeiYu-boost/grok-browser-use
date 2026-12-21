@@ -41,9 +41,9 @@ async function main() {
     const init = await mcp.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "prove-stale", version: "0.6.11" },
+      clientInfo: { name: "prove-stale", version: "0.7.0" },
     });
-    assert.equal(init.serverInfo.version, "0.6.11");
+    assert.equal(init.serverInfo.version, "0.7.0");
     const listed = await mcp.request("tools/list", {});
     assert.ok((listed.tools || []).some((t) => t.name === "emulate"));
     mcp.notify("notifications/initialized");

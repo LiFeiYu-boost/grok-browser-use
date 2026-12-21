@@ -1,8 +1,8 @@
-# grok-browser-use
+# browser-bridge
 
 **[English](README.md)** · **[简体中文](README.zh-CN.md)**
 
-**Drive the Chrome you already logged into** — from Grok, without `--remote-debugging-port`.
+**Drive the Chrome you already logged into** — from any MCP agent (Antigravity, Claude Code, Codex CLI, Cursor, etc.), without `--remote-debugging-port` and without Chrome's repeated *"Allow remote debugging?"* popup.
 
 ![macOS](https://img.shields.io/badge/macOS-Chrome-4285F4?logo=googlechrome&logoColor=white)
 ![Node](https://img.shields.io/badge/Node.js-20+-339933?logo=nodedotjs&logoColor=white)
@@ -10,44 +10,38 @@
 ![MCP](https://img.shields.io/badge/MCP-stdio-000000)
 ![License](https://img.shields.io/badge/License-MIT-yellow)
 
-Chrome 136+ ignores `--remote-debugging-port` on the default user-data-dir. [browser-use](https://github.com/browser-use/plugins) and [chrome-devtools-mcp](https://github.com/ChromeDevTools/chrome-devtools-mcp) both hit that wall. grok-browser-use attaches with an **MV3 extension + native messaging host**, so it can use the profile you already signed into.
-
-> Not an xAI or OpenAI product. The attach model is inspired by Codex’s Chrome plugin; the implementation is independent.
+Chrome 136+ blocks `--remote-debugging-port` on the default user-data-dir, and Chrome 144+'s `chrome://inspect/#remote-debugging` prompts **"Allow remote debugging?"** on reconnects. `browser-bridge` connects through an **MV3 extension + native messaging host (`com.boost.browser_bridge`)**, reusing your daily Chrome profile with zero Allow popups.
 
 ## Highlights
 
-- **Daily Chrome, not a second profile** — reuse Gmail, internal admin, operax, whatever is already signed in
-- **Grok Browser tab group** — agent tabs live in their own group and stay off your working strip
-- **Always-on pointer** — a comet cursor stays on agent pages; it is not a flash on click
-- **Background CDP** — `Runtime` + `Network` on those tabs: console (with stacks), request list, one-request headers + truncated body, TTFB/FCP, computed styles. DevTools UI stays closed
-- **wait_for** — wait for network idle, a console pattern, or a selector before you screenshot
-- **Safe clicks** — snapshot marks logout/delete as `destructive`; CDP mouse events, not synthetic `el.click()`
-- **No port 9222** — you do not have to enable `chrome://inspect/#remote-debugging`
+- **Daily Chrome, zero Allow popups** — reuse existing logins without enabling remote debugging
+- **Per-session `Agent Browser` tab groups** — each MCP session automatically gets an isolated `Agent Browser · <id>` group and owns only its own tabs
+- **Spring + Bézier pointer** — minimal monochrome pointer with cubic-Bézier glide, click ripple, Shadow DOM isolation, and automatic hide during screenshots
+- **Background CDP diagnostics** — `Runtime` + `Network` on agent tabs (console with stacks, request list, headers + truncated body, TTFB/FCP/LCP, computed styles) without opening DevTools
+- **True CDP input & safe clicks** — `click`, `hover`, and `press` (including chords like `Meta+a`, `Escape`, `Tab`) use real CDP events with DOM fallback; `snapshot` flags logout/delete actions as `destructive`
+- **Anti-bot origin guard** — skips `chrome.debugger` on `tiktok.com` / `tiktokshop.com` / `bytedance.com` and falls back to DOM-safe `page_info` / `fetch_json` / `captureVisibleTab`
+- **Direct MCP image screenshots** — `screenshot` returns both file metadata and an MCP `image` content block
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  G1[Grok session A] -->|stdio| M1[mcp/server.mjs]
-  G2[Grok session B] -->|stdio| M2[mcp/server.mjs]
+  A1[Agent session A] -->|stdio| M1[mcp/server.mjs]
+  A2[Agent session B] -->|stdio| M2[mcp/server.mjs]
   M1 -->|client| HUB[shared daily broker]
   M2 -->|client| HUB
   HUB -->|unix socket| H[native host]
   H -->|native messaging| E[MV3 extension]
-  E --> T[per-session Grok Browser group]
+  E --> T[per-session Agent Browser group]
   T --> C[Your daily Chrome]
   E -->|chrome.debugger| D[CDP Runtime + Network]
 ```
 
-Daily Chrome has **one broker per machine** (`run/daily.sock`). Every Grok session’s MCP process is a client of that hub. Each session gets its own tab group (`Grok Browser · <id>` from `GROK_SESSION_ID`) and by default only operates those tabs. CfT tests still use a per-pid socket.
-
-Control (groups, pointer, clicks) goes through the extension. Inspection uses the same `chrome.debugger` session in the background — it does not bring the Network panel to the front.
+Daily Chrome runs **one shared broker per machine** (`run/daily.sock`). Multiple MCP clients (Antigravity, Claude Code, Codex CLI, etc.) multiplex through the same hub while keeping per-session tab ownership and per-tab write serialization.
 
 ## Install
 
 ```bash
-git clone https://github.com/LiFeiYu-boost/grok-browser-use.git
-cd grok-browser-use
 chmod +x host/native-host.sh scripts/*.sh
 node scripts/install-host.mjs
 ```
@@ -55,68 +49,49 @@ node scripts/install-host.mjs
 Then in Chrome:
 
 1. Open `chrome://extensions`
-2. Turn on **Developer mode**
-3. **Load unpacked** → choose the `extension/` folder in this repo
+2. Enable **Developer mode**
+3. **Load unpacked** → choose the `extension/` folder (or click **Reload** if upgrading from an older unpacked build)
 
-The extension id must be `eljkchjmlpfpbobncnnimgfijfcehdja` (pinned by `extension/key.pem`). The native-host allowlist is bound to that id.
+The extension ID is pinned to `eljkchjmlpfpbobncnnimgfijfcehdja` via `extension/key.pem`, bound to native host `com.boost.browser_bridge`.
 
-### Wire it into Grok
+### Configure in any MCP client
 
-```bash
-ln -s "$(pwd)" ~/.grok/plugins/grok-browser-use
+Point your MCP client (Antigravity, Claude Code, Codex CLI, Cursor, etc.) at `scripts/run-mcp.sh`:
+
+```json
+{
+  "mcpServers": {
+    "browser-bridge": {
+      "command": "/absolute/path/to/repo/scripts/run-mcp.sh",
+      "env": {
+        "BROWSER_BRIDGE_TARGET": "daily"
+      }
+    }
+  }
+}
 ```
 
-Start a **new** Grok session. The MCP entry is `.mcp.json` → `scripts/run-mcp.sh`.
+Each MCP process automatically receives a unique session ID unless `BROWSER_BRIDGE_SESSION_ID` (or `MCP_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_SESSION_ID`) is explicitly provided.
 
-Grok also loads **`skills/grok-browser-use/SKILL.md`** from this plugin (tab group, pointer, destructive clicks, fallback to chrome-devtools). If the plugin is awkward or broken while Grok is using it, that skill tells Grok to open an issue on this repo.
+## Tools
 
-## What Grok can call
-
-| Action | Tools |
+| Category | Tools |
 |------|------|
-| Open, click, type, screenshot | `new_tab` `snapshot` `click` `fill` `screenshot` `run_parallel` |
-| Hover, scroll, select | `hover` `scroll` `select_option` |
-| Wait until stable | `wait_for` (`networkIdle` / `consolePattern` / `selector`); `click` / `screenshot` wait by default |
-| Requests and logs | `network` `get_network_request` `console` `get_console_message` |
-| Perf and CSS | `performance` `css_styles` |
-
-Logout / delete controls are marked `destructive` in `snapshot`. `click` refuses them unless you pass `confirmDestructive: true`. MCP stays up if the extension is asleep (`status.connectionState`).
-
-Collection is limited to the **Grok Browser** group. Your other tabs are left alone.
+| Tabs & control | `status` `list_tabs` `new_tab` `close_tab` `snapshot` `click` `fill` `hover` `scroll` `select_option` `press` `evaluate` `run_parallel` |
+| Wait & viewport | `wait_for` (`networkIdle` / `consolePattern` / `selector` / `uid`) `emulate` (`iphone` / `pixel` / `390x844x3,mobile,touch` / `reset`) `screenshot` |
+| Diagnostics | `console` `get_console_message` `network` `get_network_request` `performance` `css_styles` |
+| Safe / anti-bot helpers | `page_info` `fetch_json` `debugger_detach_all` `probes_unregister` `audit_log` |
 
 ## Tests
 
 ```bash
-node --test tests/test-*.mjs            # isolated regressions; does not touch daily Chrome
+node --test tests/test-*.mjs            # isolated unit/regression tests; does not touch daily Chrome
 node tests/test-framing.mjs
-node tests/prove-singleton-broker.mjs   # shared daily hub; does not touch Chrome
-node tests/prove-session-groups.mjs     # per-session tab groups; does not touch Chrome
-node tests/prove-daily-socket.mjs       # daily.sock is the native-host path; broker.sock is an alias
-node tests/prove-viewport-snapshot.mjs  # emulate iphone popup + snapshot cap + wait_for does not hang
-node tests/spike-native-messaging.mjs   # Chrome for Testing; does not touch daily Chrome
-node tests/acceptance.mjs
-```
-
-`prove-singleton-broker`, `prove-session-groups`, `prove-stale-broker` and
-`prove-daily-socket` do not operate Chrome. `prove-hands` and
-`prove-tab-recovery` launch isolated Chrome for Testing; the latter also needs
-`playwright-core` (`PLAYWRIGHT_MODULE` may point to its `index.mjs`). Other live
-proofs such as `prove-viewport-snapshot` operate the Grok group in daily Chrome.
-
-See the [0.6.11 issue verification](tests/issue-audit-2026-09-22.md) for coverage,
-ownership lifecycle and release limitations.
-
-## Layout
-
-```
-extension/   MV3 pointer, CDP collector, service worker
-host/        Chrome native messaging host
-mcp/         MCP stdio server
-lib/         broker · native-host install
-skills/      Grok skill
-tests/       unit tests, fixtures, live proofs
+node tests/prove-singleton-broker.mjs
+node tests/prove-session-groups.mjs
+node tests/prove-daily-socket.mjs
 ```
 
 ## License
 
-MIT. `extension/key.pem` only pins the unpacked extension id for native messaging — it is not a cloud credential. Fork and generate a new key pair if you need a different id.
+MIT. `extension/key.pem` pins the unpacked extension ID for local native messaging and is not a cloud credential.

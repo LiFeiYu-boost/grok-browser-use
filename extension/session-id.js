@@ -1,4 +1,4 @@
-export const GROUP_PREFIX = "Grok Browser";
+export const GROUP_PREFIX = "Agent Browser";
 
 export function sessionShortId(sessionId) {
   const hex = String(sessionId || "local").replace(/[^a-zA-Z0-9]/g, "");
@@ -11,7 +11,7 @@ export function sessionGroupTitle(sessionId) {
   return short ? `${GROUP_PREFIX} · ${short}` : GROUP_PREFIX;
 }
 
-export function isGrokGroupTitle(title) {
+export function isAgentGroupTitle(title) {
   return typeof title === "string" && title.startsWith(GROUP_PREFIX);
 }
 

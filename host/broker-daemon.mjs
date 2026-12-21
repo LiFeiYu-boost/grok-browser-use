@@ -28,7 +28,10 @@ function log(line) {
 
 async function main() {
   ensureRunDir();
-  const socketPath = process.env.GROK_BROWSER_DAILY_SOCKET || DAILY_SOCKET_PATH;
+  const socketPath =
+    process.env.BROWSER_BRIDGE_DAILY_SOCKET ||
+    process.env.GROK_BROWSER_DAILY_SOCKET ||
+    DAILY_SOCKET_PATH;
   const manageHost = socketPath === DEFAULT_DAILY_SOCKET_PATH;
   if (manageHost) {
     writeRuntimeConfig({ socketPath, mode: "daily", target: "daily", daemon: true });

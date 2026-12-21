@@ -19,6 +19,6 @@ test("initialize works through the documented symlink installation without launc
   assert.equal(result.status, 0, result.stderr);
   const initialized = JSON.parse(result.stdout.trim());
   assert.equal(initialized.id, 1);
-  assert.equal(initialized.result.serverInfo.name, "grok-browser-use");
-  assert.equal(initialized.result.serverInfo.version, "0.6.11");
+  assert.equal(initialized.result.serverInfo.name, "browser-bridge");
+  assert.equal(initialized.result.serverInfo.version, "0.7.0");
 });

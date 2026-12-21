@@ -1,6 +1,6 @@
-import { isGrokGroupTitle, sessionGroupTitle } from "./session-id.js";
+import { isAgentGroupTitle, sessionGroupTitle } from "./session-id.js";
 
-const PREFIX = "gbu.tab-owner.";
+const PREFIX = "bb.tab-owner.";
 
 // Session storage survives MV3 worker suspension, but not a browser restart
 // (where Chrome can reuse tab IDs). Never persist these IDs in local storage.
@@ -31,8 +31,8 @@ export class TabOwnership {
     if (group && group.title !== expected) {
       throw new Error(`tab ${tabId} belongs to "${group.title}", not this session's "${expected}"`);
     }
-    if (!owner && (!group || !isGrokGroupTitle(group.title))) {
-      throw new Error(`tab ${tabId} is not owned by this Grok Browser session`);
+    if (!owner && (!group || !isAgentGroupTitle(group.title))) {
+      throw new Error(`tab ${tabId} is not owned by this Agent Browser session`);
     }
     // Adopt grouped tabs from a pre-upgrade worker only after checking the group.
     if (!owner) await this.claim(tabId, sessionId);
@@ -56,7 +56,7 @@ export class TabOwnership {
         if (group && title !== sessionGroupTitle(owner)) return [];
         if (scope !== "all" && owner !== sessionId) return [];
       } else {
-        if (!isGrokGroupTitle(title)) return [];
+        if (!isAgentGroupTitle(title)) return [];
         if (scope !== "all" && title !== sessionGroupTitle(sessionId)) return [];
       }
       return [{
